@@ -123,6 +123,59 @@ def pattern_image(axis, bit, inverse, pw, ph):
     return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
 
 
+class Mapping:
+    """Abbildung Beamerpixel -> Kamerapixel: eine Perspektive (H) plus ein feines
+    Korrekturgitter, das Objektiv-Verzerrung (z.B. Ultraweitwinkel) ausgleicht."""
+
+    def __init__(self, H, residual):
+        self.H = np.asarray(H, float)
+        self.residual = np.asarray(residual, np.float32)   # (Zellen, Zellen, 2) in Kamerapixeln
+        self._maps = None
+        self._canvas_maps = (None, None)
+
+    def cam_maps(self, pw, ph):
+        """Für jeden Beamerpixel: wohin er im Kamerabild fällt (zwei float32-Bilder)."""
+        if self._maps is None or self._maps[0].shape != (ph, pw):
+            ys, xs = np.mgrid[0:ph, 0:pw].astype(np.float32)
+            h = self.H.astype(np.float32)
+            z = h[2, 0] * xs + h[2, 1] * ys + h[2, 2]
+            cx = (h[0, 0] * xs + h[0, 1] * ys + h[0, 2]) / z
+            cy = (h[1, 0] * xs + h[1, 1] * ys + h[1, 2]) / z
+            res = cv2.resize(self.residual, (pw, ph), interpolation=cv2.INTER_LINEAR)
+            self._maps = (cx + res[..., 0], cy + res[..., 1])
+        return self._maps
+
+    def render(self, canvas, canvas_to_cam, pw, ph):
+        """Zeichenfläche (Tastatur) so ins Beamerbild umrechnen, dass sie auf dem Tisch
+        genau an der gewünschten Stelle im Kamerabild landet."""
+        key = (pw, ph, tuple(np.round(canvas_to_cam, 6).ravel()))
+        if self._canvas_maps[0] != key:
+            cx, cy = self.cam_maps(pw, ph)
+            ai = np.linalg.inv(canvas_to_cam).astype(np.float32)
+            z = ai[2, 0] * cx + ai[2, 1] * cy + ai[2, 2]
+            mx = (ai[0, 0] * cx + ai[0, 1] * cy + ai[0, 2]) / z
+            my = (ai[1, 0] * cx + ai[1, 1] * cy + ai[1, 2]) / z
+            self._canvas_maps = (key, (mx, my))
+        mx, my = self._canvas_maps[1]
+        return cv2.remap(canvas, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+
+    def to_dict(self):
+        return {"P2C": self.H.tolist(), "residual": self.residual.tolist()}
+
+    @staticmethod
+    def from_dict(d):
+        cells = 2 ** CODE_BITS
+        res = d.get("residual") or np.zeros((cells, cells, 2)).tolist()
+        return Mapping(d["P2C"], res)
+
+
+def fill_grid(values, mask, sigma):
+    """Lücken in einem Gitter weich auffüllen (normalisierte Faltung)."""
+    num = cv2.GaussianBlur(values * mask[..., None], (0, 0), sigma)
+    den = cv2.GaussianBlur(mask, (0, 0), sigma)
+    return num / np.maximum(den, 1e-6)[..., None], den
+
+
 class Calibrator:
     """Zeigt nacheinander Streifenmuster (jeweils mit Gegenmuster, damit die automatische
     Belichtung der Kamera nicht stört) und berechnet daraus die Abbildung Beamer -> Kamera."""
@@ -136,6 +189,7 @@ class Calibrator:
         self.caps = {}
         self.result = None
         self.error = None
+        self.quality = ""
 
     @property
     def done(self):
@@ -200,8 +254,22 @@ class Calibrator:
         if H is None or inliers.sum() < 6:
             self.error = "Abgleich fehlgeschlagen: Muster nicht eindeutig. Bitte nochmal (Taste k)."
             return
-        self.result = H
-        print(f"Abgleich ok: {int(inliers.sum())} von {len(cell_ids)} Musterfeldern passen.")
+        # Restabweichung jedes Musterfelds von der reinen Perspektive = Objektiv-Verzerrung.
+        fit = cv2.perspectiveTransform(proj_pts.reshape(-1, 1, 2).astype(np.float64), H).reshape(-1, 2)
+        diff = cam_pts - fit
+        err = np.linalg.norm(diff, axis=1)
+        ok = err < 0.08 * w                      # grobe Fehldecodierungen verwerfen
+        grid = np.zeros((cells, cells, 2), np.float32)
+        mask = np.zeros((cells, cells), np.float32)
+        grid[cell_ids[ok] // cells, cell_ids[ok] % cells] = diff[ok]
+        mask[cell_ids[ok] // cells, cell_ids[ok] % cells] = 1.0
+        near, d_near = fill_grid(grid, mask, 0.7)
+        far, d_far = fill_grid(grid, mask, 2.5)
+        residual = np.where((d_near > 0.2)[..., None], near, np.where((d_far > 0.02)[..., None], far, 0.0))
+        self.result = Mapping(H, residual.astype(np.float32))
+        self.quality = f"Verzerrung bis {err[ok].max():.0f} px ausgeglichen"
+        print(f"Abgleich ok: {int(ok.sum())} von {len(cell_ids)} Musterfeldern genutzt. "
+              f"Abweichung ohne Entzerrung: im Mittel {err[ok].mean():.1f} px, maximal {err[ok].max():.1f} px.")
 
 
 # --- Tastatur auf dem Tisch ---------------------------------------------------
@@ -373,8 +441,8 @@ class Typing:
 
 
 # --- Einstellungen speichern --------------------------------------------------
-def save_settings(H, layout, proj_size):
-    data = {"P2C": np.asarray(H).tolist(), "center": layout.center, "size": layout.size,
+def save_settings(mapping, layout, proj_size):
+    data = {**mapping.to_dict(), "center": layout.center, "size": layout.size,
             "rot180": layout.rot180, "mirror": layout.mirror, "proj_size": list(proj_size)}
     with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f)
@@ -386,7 +454,7 @@ def load_settings(proj_size):
             d = json.load(f)
         if list(d["proj_size"]) != list(proj_size):
             return None, None
-        return np.array(d["P2C"], float), Layout(d["center"], d["size"], d["rot180"], d["mirror"])
+        return Mapping.from_dict(d), Layout(d["center"], d["size"], d["rot180"], d["mirror"])
     except (OSError, ValueError, KeyError):
         return None, None
 
@@ -424,11 +492,11 @@ def main(camera_index=None):
         raise SystemExit("Kein Bild von der Kamera.")
     ch, cw = frame.shape[:2]
 
-    H, layout = load_settings((pw, ph))
-    calib = None if H is not None else Calibrator(pw, ph)
+    mapping, layout = load_settings((pw, ph))
+    calib = None if mapping is not None else Calibrator(pw, ph)
     if layout is None:
         layout = Layout((cw / 2, ch / 2), cw * 0.06)
-    if H is not None:
+    if mapping is not None:
         print("Gespeicherter Abgleich geladen. Falls die Tastatur daneben liegt: Taste k.")
 
     options = vision.HandLandmarkerOptions(
@@ -455,9 +523,10 @@ def main(camera_index=None):
                 status = f"Abgleich laeuft ... {int(calib.progress * 100)}%  (Haende weg vom Tisch)"
                 if calib.done:
                     if calib.result is not None:
-                        H = calib.result
-                        save_settings(H, layout, (pw, ph))
-                        message = "Abgleich fertig. Steht Q nicht links? -> m. Auf dem Kopf? -> r."
+                        mapping = calib.result
+                        save_settings(mapping, layout, (pw, ph))
+                        message = (f"Abgleich fertig ({calib.quality}). "
+                                   "Q nicht links? -> m. Auf dem Kopf? -> r.")
                     else:
                         message = calib.error
                         print(message)
@@ -468,11 +537,10 @@ def main(camera_index=None):
                                                    int((now - start) * 1000))
                 detections = hand_ids.assign([[(lm.x * cw, lm.y * ch) for lm in lms]
                                               for lms in result.hand_landmarks], cw)
-                progress = typing.update(layout, detections, now) if H is not None else {}
+                progress = typing.update(layout, detections, now) if mapping is not None else {}
                 canvas = draw_canvas(typing.highlight(progress, now))
-                if H is not None:
-                    M = np.linalg.inv(H) @ layout.canvas_to_cam()
-                    proj_img = cv2.warpPerspective(canvas, M, (pw, ph), borderValue=(0, 0, 0))
+                if mapping is not None:
+                    proj_img = mapping.render(canvas, layout.canvas_to_cam(), pw, ph)
                 else:
                     proj_img = np.zeros((ph, pw, 3), np.uint8)
                 for key in KEYS:
@@ -516,13 +584,13 @@ def main(camera_index=None):
                 typing.mode = "pinch" if typing.mode == "verweilen" else "verweilen"
                 changed = False
             elif key == ord("k"):
-                calib, H, changed = Calibrator(pw, ph), None, False
+                calib, mapping, changed = Calibrator(pw, ph), None, False
             elif key == ord("x"):
                 typing.text, changed = "", False
             else:
                 changed = False
-            if changed and H is not None:
-                save_settings(H, layout, (pw, ph))
+            if changed and mapping is not None:
+                save_settings(mapping, layout, (pw, ph))
 
     print("\nGetippter Text:\n" + typing.text)
     cap.release()
