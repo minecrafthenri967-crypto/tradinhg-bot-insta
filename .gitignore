@@ -1,3 +1,4 @@
 hand_tracking/hand_landmarker.task
 __pycache__/
 venv/
+hand_tracking/beamer_einstellungen.json
