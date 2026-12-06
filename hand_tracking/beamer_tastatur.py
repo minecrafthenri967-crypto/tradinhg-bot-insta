@@ -242,21 +242,69 @@ class Layout:
 
 
 def draw_canvas(highlight):
-    """Zeichnet die Tastatur aufrecht (aus deiner Sicht). highlight: Key -> (Farbe)."""
+    """Zeichnet die Tastatur aufrecht (aus deiner Sicht). highlight: Key -> Farbe.
+
+    Auf Unschärfe ausgelegt: keine dünnen Rahmen, sondern dunkelgraue Tastenflächen mit
+    schwarzen Lücken dazwischen und möglichst große, dicke Buchstaben."""
     img = np.zeros((int(UNITS_H * PPU), int(UNITS_W * PPU), 3), np.uint8)
+    gap = int(PPU * 0.12)
     for key in KEYS:
-        x1 = int((key.x - UNITS_X0) * PPU) + 4
-        y1 = int((key.row - 0.5 - UNITS_Y0) * PPU) + 4
-        x2 = int((key.x + key.width - UNITS_X0) * PPU) - 4
-        y2 = int((key.row + 0.5 - UNITS_Y0) * PPU) - 4
-        if key in highlight:
-            cv2.rectangle(img, (x1, y1), (x2, y2), highlight[key], -1)
-        cv2.rectangle(img, (x1, y1), (x2, y2), (200, 200, 200), 4)
-        scale = 1.1 if len(key.label) <= 2 else 0.8
-        (tw, th), _ = cv2.getTextSize(key.label, cv2.FONT_HERSHEY_SIMPLEX, scale, 3)
+        x1 = int((key.x - UNITS_X0) * PPU) + gap
+        y1 = int((key.row - 0.5 - UNITS_Y0) * PPU) + gap
+        x2 = int((key.x + key.width - UNITS_X0) * PPU) - gap
+        y2 = int((key.row + 0.5 - UNITS_Y0) * PPU) - gap
+        cv2.rectangle(img, (x1, y1), (x2, y2), highlight.get(key, (45, 45, 45)), -1)
+        thick = max(2, int(PPU * 0.11))
+        # Schrift so groß wie möglich: 75 % der Tastenhöhe bzw. 85 % der Breite
+        scale = 1.0
+        (tw, th), _ = cv2.getTextSize(key.label, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        scale = min(0.75 * (y2 - y1) / th, 0.85 * (x2 - x1) / tw)
+        (tw, th), _ = cv2.getTextSize(key.label, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
         cv2.putText(img, key.label, ((x1 + x2 - tw) // 2, (y1 + y2 + th) // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 3, cv2.LINE_AA)
+                    cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), thick, cv2.LINE_AA)
     return img
+
+
+# --- Hände --------------------------------------------------------------------
+HAND_CONFIDENCE = 0.3   # niedriger = findet Hände bei Beamerlicht eher (Test mit deinem Video)
+HAND_KEEP_FRAMES = 10   # so lange merkt sich das Programm eine kurz verschwundene Hand
+
+
+def enhance(frame):
+    """Kontrast verstärken (CLAHE). Hilft der Handerkennung im Lila-Beamerlicht deutlich."""
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    lab[..., 0] = cv2.createCLAHE(2.0, (8, 8)).apply(lab[..., 0])
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+
+class HandIds:
+    """Gibt jeder Hand eine feste Nummer, über die Position des Handgelenks.
+    (MediaPipe liefert die Hände in wechselnder Reihenfolge.)"""
+
+    def __init__(self):
+        self.known = {}   # Nummer -> (Handgelenk, zuletzt gesehen)
+        self.next_id = 0
+        self.frame = 0
+
+    def assign(self, hands, frame_w):
+        self.frame += 1
+        free = dict(self.known)
+        out = []
+        for pts in hands:
+            wrist = np.asarray(pts[0], float)
+            best, best_d = None, 0.25 * frame_w
+            for hid, (pos, _) in free.items():
+                d = np.linalg.norm(wrist - pos)
+                if d < best_d:
+                    best, best_d = hid, d
+            if best is None:
+                best, self.next_id = self.next_id, self.next_id + 1
+            else:
+                del free[best]
+            self.known[best] = (wrist, self.frame)
+            out.append((str(best), pts))
+        self.known = {h: v for h, v in self.known.items() if self.frame - v[1] <= HAND_KEEP_FRAMES}
+        return out
 
 
 # --- Tippen -------------------------------------------------------------------
@@ -282,6 +330,7 @@ class Typing:
             p = np.asarray(pts, float)
             st = self.pointers.setdefault(label, {"tip": p[8], "key": None, "since": t,
                                                   "hist": [], "armed": True, "pinched": False})
+            st["seen"] = t
             st["tip"] = 0.5 * p[8] + 0.5 * st["tip"]           # leichte Glättung
             st["hist"] = [(ht, hp) for ht, hp in st["hist"] if t - ht <= SPEED_WINDOW] + [(t, st["tip"])]
             if self.mode == "verweilen":
@@ -309,8 +358,8 @@ class Typing:
                     key = layout.key_at((p[4] + p[8]) / 2)
                     if key is not None:
                         self.press(key, t)
-        seen = {label for label, _ in detections}
-        self.pointers = {k: v for k, v in self.pointers.items() if k in seen}
+        # Kurz verschwundene Hände nicht sofort vergessen (MediaPipe verliert sie oft für 1-2 Bilder)
+        self.pointers = {k: v for k, v in self.pointers.items() if t - v["seen"] <= 0.3}
         return progress
 
     def highlight(self, progress, t):
@@ -385,10 +434,11 @@ def main(camera_index=None):
     options = vision.HandLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
         running_mode=vision.RunningMode.VIDEO, num_hands=2,
-        min_hand_detection_confidence=0.5, min_hand_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
+        min_hand_detection_confidence=HAND_CONFIDENCE, min_hand_presence_confidence=HAND_CONFIDENCE,
+        min_tracking_confidence=HAND_CONFIDENCE,
     )
     typing = Typing()
+    hand_ids = HandIds()
     start = time.monotonic()
     message = ""
     with vision.HandLandmarker.create_from_options(options) as detector:
@@ -413,11 +463,11 @@ def main(camera_index=None):
                         print(message)
                     calib = None
             else:
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                rgb = cv2.cvtColor(enhance(frame), cv2.COLOR_BGR2RGB)
                 result = detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb),
                                                    int((now - start) * 1000))
-                detections = [(str(i), [(lm.x * cw, lm.y * ch) for lm in lms])
-                              for i, lms in enumerate(result.hand_landmarks)]
+                detections = hand_ids.assign([[(lm.x * cw, lm.y * ch) for lm in lms]
+                                              for lms in result.hand_landmarks], cw)
                 progress = typing.update(layout, detections, now) if H is not None else {}
                 canvas = draw_canvas(typing.highlight(progress, now))
                 if H is not None:
@@ -429,6 +479,11 @@ def main(camera_index=None):
                     cv2.polylines(view, [layout.key_corners_cam(key)], True, (255, 220, 120), 1, cv2.LINE_AA)
                 for lms in result.hand_landmarks:
                     draw_hand(view, lms)
+                for label, pts in detections:      # Zeigefinger = "Cursor" jeder Hand
+                    tip = tuple(int(v) for v in pts[8])
+                    cv2.circle(view, tip, 14, (0, 255, 255), 3)
+                    cv2.putText(view, f"Hand {label}", (tip[0] + 16, tip[1] - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 status = (f"Modus: {typing.mode} (p)  |  Pfeile/+/- verschieben  |  r drehen  m spiegeln  "
                           f"|  k neu abgleichen  |  x loeschen")
                 if message:
