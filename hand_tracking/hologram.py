@@ -214,10 +214,12 @@ def render(frame, objects, states):
 
 
 def make_objects(w, h):
+    # Ein einzelner Würfel in der Bildmitte.
+    # Weitere Objekte einfach als Zeile ergänzen, z.B.:
+    #   Obj("pyramide", w * 0.25, h * 0.5, 70, (0, 165, 255)),
+    #   Obj("oktaeder", w * 0.75, h * 0.5, 60, (255, 0, 200)),
     return [
-        Obj("wuerfel", w * 0.25, h * 0.5, 70, (255, 200, 0)),     # cyan-blau (BGR)
-        Obj("pyramide", w * 0.5, h * 0.45, 70, (0, 165, 255)),    # orange
-        Obj("oktaeder", w * 0.75, h * 0.5, 60, (255, 0, 200)),    # violett
+        Obj("wuerfel", w * 0.5, h * 0.5, 100, (255, 200, 0)),     # cyan-blau (BGR)
     ]
 
 
@@ -244,6 +246,7 @@ def main(camera_index=None):
     cv2.resizeWindow(window, 1280, 720)
     cv2.moveWindow(window, 50, 50)
 
+    print("Hologramm-Modus gestartet. Im Fenster sollte ein Würfel in der Mitte schweben.")
     states, objects = {}, None
     start = last = time.monotonic()
     with vision.HandLandmarker.create_from_options(options) as detector:
@@ -277,6 +280,8 @@ def main(camera_index=None):
             for lms in result.hand_landmarks:
                 draw_hand(frame, lms)
             render(frame, objects, states)
+            cv2.putText(frame, "HOLOGRAMM-MODUS  |  Pinch = greifen  |  r = Reset  |  q = Ende",
+                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
 
             cv2.imshow(window, frame)
             key = cv2.waitKey(1) & 0xFF
