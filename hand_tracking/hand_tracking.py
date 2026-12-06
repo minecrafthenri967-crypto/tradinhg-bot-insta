@@ -9,6 +9,7 @@ Beenden: Taste "q" oder ESC
 """
 
 import os
+import sys
 import time
 import urllib.request
 
@@ -68,9 +69,14 @@ def main(camera_index=0):
         min_tracking_confidence=0.5,
     )
 
-    cap = cv2.VideoCapture(camera_index)
+    # Unter Windows öffnet DirectShow die Webcam deutlich schneller und zuverlässiger
+    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(camera_index, backend)
     if not cap.isOpened():
         raise SystemExit(f"Webcam {camera_index} konnte nicht geöffnet werden.")
+
+    window = "Hand-Tracking (q = Ende)"
+    cv2.namedWindow(window, cv2.WINDOW_NORMAL)  # genau EIN Fenster
 
     start = time.monotonic()
     with vision.HandLandmarker.create_from_options(options) as detector:
@@ -92,10 +98,13 @@ def main(camera_index=0):
 
             cv2.putText(frame, f"Haende: {len(result.hand_landmarks)}", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-            cv2.imshow("Hand-Tracking (q = Ende)", frame)
+            cv2.imshow(window, frame)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
+                break
+            # Beenden, wenn das Fenster per X geschlossen wurde
+            if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
 
     cap.release()
