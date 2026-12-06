@@ -112,8 +112,15 @@ def main(camera_index=None):
 
     window = "Hand-Tracking (q = Ende)"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)  # genau EIN Fenster
+    cv2.resizeWindow(window, 960, 540)
+    cv2.moveWindow(window, 50, 50)               # sichtbar oben links platzieren
+    if hasattr(cv2, "WND_PROP_TOPMOST"):
+        cv2.setWindowProperty(window, cv2.WND_PROP_TOPMOST, 1)  # immer im Vordergrund
 
+    print("Fenster geöffnet. Unten zählt der Bildzähler hoch, solange die Kamera liefert.")
     start = time.monotonic()
+    frames = 0
+    last_status = 0.0
     with vision.HandLandmarker.create_from_options(options) as detector:
         while True:
             ok, frame = cap.read()
@@ -131,6 +138,14 @@ def main(camera_index=None):
             for landmarks in result.hand_landmarks:
                 draw_hand(frame, landmarks)
 
+            # Statuszeile im Terminal (1x pro Sekunde)
+            frames += 1
+            now = time.monotonic()
+            if now - last_status >= 1.0:
+                print(f"\rBilder: {frames}  |  Haende: {len(result.hand_landmarks)}   ",
+                      end="", flush=True)
+                last_status = now
+
             cv2.putText(frame, f"Haende: {len(result.hand_landmarks)}", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
             cv2.imshow(window, frame)
@@ -142,6 +157,7 @@ def main(camera_index=None):
             if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
 
+    print("\nBeendet.")
     cap.release()
     cv2.destroyAllWindows()
 
