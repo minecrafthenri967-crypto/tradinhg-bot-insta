@@ -4,7 +4,7 @@ Hand-Tracking mit der Webcam.
 Erkennt automatisch bis zu 2 Hände im Kamerabild und zeichnet das
 "Skelett" (21 Gelenkpunkte + Verbindungslinien) ein.
 
-Start:   python hand_tracking.py
+Start:   Doppelklick auf start.bat  (oder: python hand_tracking.py [Kameranummer])
 Beenden: Taste "q" oder ESC
 """
 
@@ -57,8 +57,45 @@ def draw_hand(frame, landmarks):
         cv2.circle(frame, p, 4, POINT_COLOR, -1)
 
 
-def main(camera_index=0):
+BACKEND = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+
+
+def find_cameras(max_index=5):
+    """Probiert Kamera 0..max_index-1 durch und gibt die zurück, die ein Bild liefern."""
+    found = []
+    for i in range(max_index):
+        cap = cv2.VideoCapture(i, BACKEND)
+        if cap.isOpened():
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                found.append((i, frame.shape[1], frame.shape[0]))
+        cap.release()
+    return found
+
+
+def choose_camera():
+    """Fragt im Terminal, welche Kamera benutzt werden soll (z.B. Camo/iPhone)."""
+    if len(sys.argv) > 1:
+        return int(sys.argv[1])
+    print("Suche Kameras ...")
+    cams = find_cameras()
+    if not cams:
+        raise SystemExit("Keine Kamera gefunden. Läuft Camo Studio und ist das iPhone verbunden?")
+    if len(cams) == 1:
+        return cams[0][0]
+    for i, w, h in cams:
+        print(f"  [{i}]  {w}x{h}")
+    print("Tipp: Camo/iPhone hat meist die höhere Auflösung. Im Zweifel einfach ausprobieren.")
+    while True:
+        choice = input("Welche Kamera? Nummer eingeben: ").strip()
+        if choice.isdigit() and int(choice) in [c[0] for c in cams]:
+            return int(choice)
+
+
+def main(camera_index=None):
     ensure_model()
+    if camera_index is None:
+        camera_index = choose_camera()
 
     options = vision.HandLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
@@ -69,9 +106,7 @@ def main(camera_index=0):
         min_tracking_confidence=0.5,
     )
 
-    # Unter Windows öffnet DirectShow die Webcam deutlich schneller und zuverlässiger
-    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
-    cap = cv2.VideoCapture(camera_index, backend)
+    cap = cv2.VideoCapture(camera_index, BACKEND)
     if not cap.isOpened():
         raise SystemExit(f"Webcam {camera_index} konnte nicht geöffnet werden.")
 
